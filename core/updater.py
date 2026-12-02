@@ -285,6 +285,72 @@ def _verify_sha256(file_path: str, asset_name: str, checksums_url: str) -> bool:
         return True
 
 
+def _ps_escape(value: str) -> str:
+    """Escapes a string for safe inclusion inside PowerShell single-quoted literals."""
+    return value.replace("'", "''")
+
+
+def _get_powershell_exe() -> str:
+    """Returns the full path to Windows PowerShell 5.1 if available, falling back to 'powershell'."""
+    sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
+    ps_path = os.path.join(sys_root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    return ps_path if os.path.isfile(ps_path) else "powershell"
+
+
+def _build_clean_env() -> dict:
+    """Returns a copy of os.environ stripped of PyInstaller _PYI_/_MEIPASS variables."""
+    meipass = getattr(sys, "_MEIPASS", None)
+    meipass_norm = os.path.normcase(os.path.abspath(meipass)) if meipass else None
+    clean_env = {}
+    for k, v in os.environ.items():
+        if k.startswith("_PYI_") or k.startswith("_MEIPASS"):
+            continue
+        if meipass_norm:
+            if k.upper() == "PATH":
+                parts = [
+                    p for p in v.split(os.pathsep)
+                    if p and not os.path.normcase(os.path.abspath(p)).startswith(meipass_norm)
+                ]
+                clean_env[k] = os.pathsep.join(parts)
+                continue
+            if meipass_norm in os.path.normcase(v):
+                continue
+        clean_env[k] = v
+    return clean_env
+
+
+def _spawn_hidden_powershell(script_path: str, env: Optional[dict] = None) -> subprocess.Popen:
+    """
+    Spawns a hidden Windows PowerShell process that survives parent exit.
+    IMPORTANT: Never combine CREATE_NO_WINDOW with DETACHED_PROCESS for powershell.exe —
+    Windows PowerShell immediately exits with code 0 without executing -File when
+    DETACHED_PROCESS is set.
+    """
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = 0  # SW_HIDE
+    creationflags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+    return subprocess.Popen(
+        [
+            _get_powershell_exe(),
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+            script_path,
+        ],
+        creationflags=creationflags,
+        startupinfo=si,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+    )
+
+
 class UpdateManager(QObject):
     """Non-blocking background GitHub Releases update checker and installer."""
 
@@ -389,12 +455,43 @@ class UpdateManager(QObject):
         pid = os.getpid()
         ppid = os.getppid()
         script_path = os.path.join(tmp_dir, "apply_update.ps1")
-        # Wait for BOTH Python child (pid) and PyInstaller --onefile bootloader parent (ppid),
-        # retry replacing the exe cleanly (with .old rename fallback), clear all PyInstaller
-        # env vars so the relaunched --onefile binary unpacks fresh, and launch via Start-Process.
+        log_path = os.path.join(tempfile.gettempdir(), "gpu_sentry_updater.log")
+
+        current_exe_ps = _ps_escape(current_exe)
+        current_dir_ps = _ps_escape(current_dir)
+        old_exe_ps = _ps_escape(old_exe)
+        new_exe_ps = _ps_escape(new_exe)
+        tmp_dir_ps = _ps_escape(tmp_dir)
+        log_path_ps = _ps_escape(log_path)
+
+        # Wait for Python child (pid) and, if it is the PyInstaller --onefile bootloader
+        # (same executable path), its parent (ppid). Retry replacing the exe cleanly with
+        # rollback protection, clear all PyInstaller env vars, and relaunch visibly.
         ps_script = f"""
 $ErrorActionPreference = 'SilentlyContinue'
-foreach ($p in @({pid}, {ppid})) {{
+$logFile = '{log_path_ps}'
+function Write-Log($msg) {{
+    $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    Add-Content -LiteralPath $logFile -Value "[$ts] $msg" -ErrorAction SilentlyContinue
+}}
+Set-Content -LiteralPath $logFile -Value "=== GPU Sentry Updater v{rel.version} ===" -ErrorAction SilentlyContinue
+
+$currentExe = '{current_exe_ps}'
+$currentDir = '{current_dir_ps}'
+$oldExe = '{old_exe_ps}'
+$newExe = '{new_exe_ps}'
+$tmpDir = '{tmp_dir_ps}'
+
+$waitPids = @({pid})
+try {{
+    $parentProc = Get-Process -Id {ppid} -ErrorAction Stop
+    if ($parentProc.Path -and ($parentProc.Path -ieq $currentExe)) {{
+        $waitPids += {ppid}
+    }}
+}} catch {{}}
+
+Write-Log "Waiting for PIDs: $($waitPids -join ', ')"
+foreach ($p in $waitPids) {{
     if ($p -gt 0) {{
         for ($i = 0; $i -lt 60; $i++) {{
             if (-not (Get-Process -Id $p -ErrorAction SilentlyContinue)) {{ break }}
@@ -402,22 +499,30 @@ foreach ($p in @({pid}, {ppid})) {{
         }}
     }}
 }}
+Write-Log "Target process(es) exited."
 
 $replaced = $false
 for ($attempt = 0; $attempt -lt 30; $attempt++) {{
     try {{
-        if (Test-Path -LiteralPath '{old_exe}') {{
-            Remove-Item -LiteralPath '{old_exe}' -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $oldExe) {{
+            Remove-Item -LiteralPath $oldExe -Force -ErrorAction SilentlyContinue
         }}
-        if (Test-Path -LiteralPath '{current_exe}') {{
-            Move-Item -LiteralPath '{current_exe}' -Destination '{old_exe}' -Force -ErrorAction Stop
+        if (Test-Path -LiteralPath $currentExe) {{
+            Move-Item -LiteralPath $currentExe -Destination $oldExe -Force -ErrorAction Stop
         }}
-        Copy-Item -LiteralPath '{new_exe}' -Destination '{current_exe}' -Force -ErrorAction Stop
+        Copy-Item -LiteralPath $newExe -Destination $currentExe -Force -ErrorAction Stop
         $replaced = $true
+        Write-Log "Replaced executable on attempt $($attempt + 1)."
         break
     }} catch {{
+        Write-Log "Attempt $($attempt + 1) failed: $($_.Exception.Message)"
         Start-Sleep -Milliseconds 300
     }}
+}}
+
+if (-not $replaced -and -not (Test-Path -LiteralPath $currentExe) -and (Test-Path -LiteralPath $oldExe)) {{
+    Move-Item -LiteralPath $oldExe -Destination $currentExe -Force -ErrorAction SilentlyContinue
+    Write-Log "Restored previous executable after failed swap."
 }}
 
 # Clear inherited PyInstaller env vars so the new --onefile exe starts cleanly
@@ -425,38 +530,114 @@ Get-ChildItem Env: | Where-Object {{ $_.Name -like '_PYI_*' -or $_.Name -like '_
     Remove-Item "Env:$($_.Name)" -ErrorAction SilentlyContinue
 }}
 
-if (Test-Path -LiteralPath '{current_exe}') {{
-    Start-Process -FilePath '{current_exe}' -WorkingDirectory '{current_dir}'
+if (Test-Path -LiteralPath $currentExe) {{
+    try {{
+        $proc = Start-Process -FilePath $currentExe -WorkingDirectory $currentDir -WindowStyle Normal -PassThru -ErrorAction Stop
+        Write-Log "Relaunched executable (PID=$($proc.Id))."
+    }} catch {{
+        Write-Log "Failed to relaunch: $($_.Exception.Message)"
+    }}
+}} else {{
+    Write-Log "Executable missing at $currentExe; cannot relaunch."
 }}
+
 Start-Sleep -Seconds 2
-Remove-Item -LiteralPath '{old_exe}' -Force -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath '{tmp_dir}' -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $oldExe -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
 """
         with open(script_path, "w", encoding="utf-8") as f:
             f.write(ps_script)
 
-        # Strip PyInstaller env vars from the updater helper's environment too
-        clean_env = {
-            k: v for k, v in os.environ.items()
-            if not k.startswith("_PYI_") and not k.startswith("_MEIPASS")
-        }
-        si = subprocess.STARTUPINFO()
-        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        si.wShowWindow = 0  # SW_HIDE
-        creationflags = 0x08000000 | 0x00000008  # CREATE_NO_WINDOW | DETACHED_PROCESS
-        subprocess.Popen(
-            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", script_path],
-            creationflags=creationflags,
-            startupinfo=si,
-            env=clean_env,
-            close_fds=True,
-        )
+        proc = _spawn_hidden_powershell(script_path, env=_build_clean_env())
         self.status_changed.emit(f"Installing v{rel.version} and restarting...")
         time.sleep(0.3)
+        if proc.poll() is not None:
+            raise RuntimeError(f"Updater helper exited prematurely (code {proc.returncode}).")
+        self.restart_requested.emit()
+
+    def _install_uv_windows_deferred(self, uv_bin: str, target_pkg: str, rel: ReleaseInfo):
+        """
+        On Windows, updating a running `uv tool` venv in-place can fail due to locked
+        pythonw.exe / PyQt6 DLLs. Defer the uv tool upgrade + relaunch to a hidden
+        PowerShell helper that runs right after the app exits.
+        """
+        from core.shortcut import _resolve_windows_gui_target
+
+        exe, base_args, work_dir = _resolve_windows_gui_target()
+        launch_args = (
+            [base_args.strip('"')]
+            if base_args and not base_args.startswith("-")
+            else base_args.split()
+        )
+
+        tmp_dir = tempfile.mkdtemp(prefix="gpu_sentry_upd_")
+        script_path = os.path.join(tmp_dir, "apply_uv_update.ps1")
+        log_path = os.path.join(tempfile.gettempdir(), "gpu_sentry_updater.log")
+        pid = os.getpid()
+
+        uv_bin_ps = _ps_escape(uv_bin)
+        target_pkg_ps = _ps_escape(target_pkg)
+        exe_ps = _ps_escape(exe)
+        work_dir_ps = _ps_escape(work_dir)
+        tmp_dir_ps = _ps_escape(tmp_dir)
+        log_path_ps = _ps_escape(log_path)
+        args_ps = ", ".join(f"'{_ps_escape(a)}'" for a in launch_args)
+
+        ps_script = f"""
+$ErrorActionPreference = 'SilentlyContinue'
+$logFile = '{log_path_ps}'
+function Write-Log($msg) {{
+    $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    Add-Content -LiteralPath $logFile -Value "[$ts] $msg" -ErrorAction SilentlyContinue
+}}
+Set-Content -LiteralPath $logFile -Value "=== GPU Sentry uv Updater v{rel.version} ===" -ErrorAction SilentlyContinue
+
+for ($i = 0; $i -lt 60; $i++) {{
+    if (-not (Get-Process -Id {pid} -ErrorAction SilentlyContinue)) {{ break }}
+    Start-Sleep -Milliseconds 250
+}}
+Write-Log "App PID {pid} exited. Running uv tool install..."
+
+& '{uv_bin_ps}' tool install --upgrade --reinstall --force '{target_pkg_ps}' *> $null
+if ($LASTEXITCODE -ne 0) {{
+    Write-Log "Primary uv install failed ($LASTEXITCODE); attempting clean reinstall..."
+    & '{uv_bin_ps}' tool uninstall gpu-sentry *> $null
+    $brokenDir = Join-Path $env:APPDATA 'uv\\tools\\gpu-sentry'
+    if (Test-Path -LiteralPath $brokenDir) {{
+        Remove-Item -LiteralPath $brokenDir -Recurse -Force -ErrorAction SilentlyContinue
+    }}
+    & '{uv_bin_ps}' tool install --reinstall --force '{target_pkg_ps}' *> $null
+}}
+Write-Log "uv install finished with exit code $LASTEXITCODE."
+
+$launchArgs = @({args_ps})
+try {{
+    if ($launchArgs.Count -gt 0) {{
+        $proc = Start-Process -FilePath '{exe_ps}' -ArgumentList $launchArgs -WorkingDirectory '{work_dir_ps}' -WindowStyle Normal -PassThru -ErrorAction Stop
+    }} else {{
+        $proc = Start-Process -FilePath '{exe_ps}' -WorkingDirectory '{work_dir_ps}' -WindowStyle Normal -PassThru -ErrorAction Stop
+    }}
+    Write-Log "Relaunched app (PID=$($proc.Id))."
+}} catch {{
+    Write-Log "Failed to relaunch: $($_.Exception.Message)"
+}}
+
+Start-Sleep -Seconds 2
+Remove-Item -LiteralPath '{tmp_dir_ps}' -Recurse -Force -ErrorAction SilentlyContinue
+"""
+        with open(script_path, "w", encoding="utf-8") as f:
+            f.write(ps_script)
+
+        proc = _spawn_hidden_powershell(script_path)
+        self.download_progress.emit(100)
+        self.status_changed.emit(f"Installing v{rel.version} and restarting...")
+        time.sleep(0.3)
+        if proc.poll() is not None:
+            raise RuntimeError(f"Updater helper exited prematurely (code {proc.returncode}).")
         self.restart_requested.emit()
 
     def _install_python_or_uv(self, rel: ReleaseInfo):
-        creationflags = 0x08000000 if sys.platform == "win32" else 0
+        creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
         target_pkg = rel.wheel_asset_url or f"git+https://github.com/{GITHUB_SLUG}.git@{rel.tag_name}"
 
         uv_bin = shutil.which("uv")
@@ -466,6 +647,9 @@ Remove-Item -LiteralPath '{tmp_dir}' -Recurse -Force -ErrorAction SilentlyContin
         self.download_progress.emit(25)
 
         if mode == "uv_tool" and uv_bin:
+            if sys.platform == "win32":
+                self._install_uv_windows_deferred(uv_bin, target_pkg, rel)
+                return
             cmd = [uv_bin, "tool", "install", "--upgrade", "--reinstall", "--force", target_pkg]
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, creationflags=creationflags)
             if proc.returncode != 0:
@@ -488,7 +672,10 @@ Remove-Item -LiteralPath '{tmp_dir}' -Recurse -Force -ErrorAction SilentlyContin
             subprocess.Popen(
                 launch_cmd,
                 cwd=work_dir,
-                creationflags=0x08000000 | 0x00000008,
+                creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 close_fds=True,
             )
         else:
